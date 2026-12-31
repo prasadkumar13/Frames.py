@@ -1,0 +1,93 @@
+# Frames.py — Smart Video Frame Extraction
+
+A Windows Python CLI tool for extracting clean, searchable keyframes from local videos or YouTube URLs. Detects scene changes, filters out blurry, very dark, and near-duplicate frames, builds labeled `5x5` contact sheets, extracts embedded or sidecar subtitles, and writes a structured `index.csv`.
+
+---
+
+## Features
+
+- **Local & YouTube input:** Works with `.mp4`, `.mkv`, `.mov`, `.webm`, and YouTube URLs (downloads into `output/<video-name>/video.mp4` via `yt-dlp`).
+- **Three extraction modes:**
+  - `smart` *(default)* — extracts frames at scene cuts using HSV histogram + pixel difference detection, plus clean intra-scene visual shifts respecting `--min-gap`.
+  - `every` — extracts frames at a fixed interval (`--seconds N`, default `5`).
+  - `best` — evaluates each detected scene and saves its sharpest frame (Laplacian variance).
+- **Quality filtering (`smart` and `best`):**
+  - Removes near-duplicate frames using 64-bit dHash Hamming distance and histogram correlation.
+  - Removes blurry frames (low Laplacian variance) and very dark frames (low mean + 95th-percentile luma).
+  - Always preserves the first frame of every detected scene.
+- **Contact sheets:** Renders `5x5` JPEG grids (`sheets/sheet_001.jpg`, ...) with `MM:SS` timestamps and scene numbers.
+- **Subtitle matching:** Automatically extracts embedded text subtitles (e.g. `.mkv`) or sidecar `.srt` files and populates the `dialogue` column in `index.csv`.
+- **Stream duration validation:** Uses `ffprobe` video stream metadata and actual scanned frames rather than trusting potentially inaccurate container durations.
+
+---
+
+## Requirements & Installation
+
+- Python 3.10+
+- FFmpeg & FFprobe (available on `PATH`)
+- Python packages:
+
+```bash
+pip install -r requirements.txt
+```
+
+(`opencv-python`, `yt-dlp`, `Pillow`, `numpy`)
+
+---
+
+## Usage Examples
+
+```bash
+# Smart scene-based extraction from a YouTube URL
+python Frames.py "https://youtu.be/U0EI7XFkkV4" --mode smart
+
+# Smart extraction from a local MKV (also extracts embedded subtitles if present)
+python Frames.py episode.mkv --mode smart
+
+# Fixed interval extraction every 5 seconds
+python Frames.py video.mp4 --mode every --seconds 5
+
+# Sharpest frame per detected scene
+python Frames.py video.mp4 --mode best
+```
+
+### CLI Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--mode` | `smart` | Extraction mode: `smart`, `every`, or `best` |
+| `--seconds` | `5.0` | Interval in seconds for `--mode every` |
+| `--min-gap` | `1.0` | Minimum gap in seconds between scene detections |
+| `--threshold` | `0.32` | Scene-change sensitivity (`0.01`–`1.0`, lower = more sensitive) |
+| `--out` | `output/<video-name>` | Custom output directory |
+| `--force` | `False` | Overwrite existing extracted output without prompting |
+
+---
+
+## Output Structure
+
+By default, results are saved inside the project folder under `output/<video-name>/`:
+
+```text
+output/<video-name>/
+├── video.mp4          # Present when source is a URL
+├── index.csv          # Searchable frame metadata + matched dialogue
+├── frames/
+│   ├── frame_0001.jpg
+│   └── ...
+└── sheets/
+    ├── sheet_001.jpg  # 5x5 contact sheets with MM:SS labels
+    └── ...
+```
+
+### `index.csv` Columns
+
+`frame_file, timestamp_sec, timestamp_mmss, scene_number, sharpness, dialogue`
+
+---
+
+## Author
+
+**Prasad Kumar Pradhan** — CSE (AI & ML), GITA Autonomous College, Bhubaneswar  
+GitHub: [@prasadkumar13](https://github.com/prasadkumar13)  
+LinkedIn: [linkedin.com/in/prasad-kumar-b47bb7378](https://www.linkedin.com/in/prasad-kumar-b47bb7378)

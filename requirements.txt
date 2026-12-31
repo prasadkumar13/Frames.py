@@ -1,0 +1,4 @@
+opencv-python>=5.1.0
+yt-dlp>=2026.12.12
+Pillow>=11.3.0
+numpy>=2.5.5
