@@ -2,3 +2,6 @@ opencv-python>=5.1.0
 yt-dlp>=2026.12.12
 Pillow>=11.3.0
 numpy>=2.5.5
+torch>=2.11.0
+torchvision>=0.26.0
+open_clip_torch>=4.3.0

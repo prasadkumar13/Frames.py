@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.pyo
 output/
+models/
 *.mp4
 *.mkv
 *.webm

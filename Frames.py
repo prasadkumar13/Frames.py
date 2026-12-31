@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -22,6 +23,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "output"
+MODELS_DIR = PROJECT_ROOT / "models"
+HF_CACHE_DIR = MODELS_DIR / "hf-cache"
+TORCH_CACHE_DIR = MODELS_DIR / "torch-cache"
+
+# Force all HuggingFace / PyTorch model caches onto E: before importing torch/open_clip.
+os.environ["HF_HOME"] = str(HF_CACHE_DIR)
+os.environ["TORCH_HOME"] = str(TORCH_CACHE_DIR)
 
 FFMPEG_CANDIDATES = [
     Path(r"E:\GameDev\FFmpeg\bin\ffmpeg.exe"),
@@ -38,9 +46,47 @@ DEFAULT_EVERY_SEC = 5.0
 
 DARK_MEAN_LUMA = 15.0
 DARK_P95_LUMA = 40.0
+EXTREME_BLACK_MEAN_LUMA = 5.0
+EXTREME_WHITE_MEAN_LUMA = 250.0
 BLUR_LAPLACIAN_MIN = 35.0
 DHASH_DUPLICATE_MAX_DIST = 5
 HIST_CORR_DUPLICATE_MIN = 0.985
+
+DEFAULT_AI_MODEL = "ViT-B-32"
+DEFAULT_AI_PRETRAINED = "openai"
+DEFAULT_AI_THRESHOLD = 0.92
+AI_BATCH_SIZE = 32
+AI_TAG_THRESHOLD = 0.23
+AI_MAX_TAGS = 5
+AI_ZERO_SHOT_TAGS = [
+    "person",
+    "man",
+    "woman",
+    "child",
+    "house",
+    "building",
+    "street",
+    "forest",
+    "tree",
+    "vehicle",
+    "motorcycle",
+    "car",
+    "night",
+    "day",
+    "indoor",
+    "outdoor",
+    "water",
+    "river",
+    "food",
+    "text",
+    "close-up face",
+    "crowd",
+    "animal",
+    "sky",
+    "stairs",
+    "shop",
+    "phone",
+]
 
 SHEET_COLS = 5
 SHEET_ROWS = 5
@@ -89,6 +135,8 @@ class ExtractedFrame:
     sharpness: float
     dialogue: str
     image_path: Path
+    tags: str = ""
+    ai_similarity_to_prev: str = ""
 
 
 @dataclass
@@ -100,9 +148,16 @@ class ExtractionStats:
     duplicates_removed: int = 0
     blurry_removed: int = 0
     dark_removed: int = 0
+    extreme_removed: int = 0
+    ai_duplicates_removed: int = 0
     sheets_created: int = 0
     actual_duration_sec: float = 0.0
     total_frames_scanned: int = 0
+    ai_used: bool = False
+    ai_device: str = ""
+    ai_model: str = ""
+    ai_load_sec: float = 0.0
+    ai_vram_mb: float = 0.0
 
 
 def find_binary(name: str, preferred: list[Path]) -> Optional[Path]:
@@ -288,9 +343,10 @@ def prepare_output_dir(out_dir: Path, force: bool, keep_existing_video: bool = F
         if sub_path.exists():
             shutil.rmtree(sub_path)
         sub_path.mkdir(parents=True, exist_ok=True)
-    idx_path = out_dir / "index.csv"
-    if idx_path.exists():
-        idx_path.unlink()
+    for stale in ("index.csv", "embeddings.npy"):
+        stale_path = out_dir / stale
+        if stale_path.exists():
+            stale_path.unlink()
 
 
 def download_youtube(
@@ -594,6 +650,11 @@ def is_near_duplicate(
     return False
 
 
+def is_extreme_luma(mean_luma: float) -> bool:
+    """Detect pure black fade-in or pure white flash frames."""
+    return mean_luma < EXTREME_BLACK_MEAN_LUMA or mean_luma > EXTREME_WHITE_MEAN_LUMA
+
+
 def check_quality_rejection(
     hist: np.ndarray,
     dhash: np.ndarray,
@@ -602,7 +663,9 @@ def check_quality_rejection(
     p95_luma: float,
     recent_kept: Iterable[tuple[np.ndarray, np.ndarray]],
 ) -> Optional[str]:
-    """Return rejection reason ('dark', 'blurry', 'duplicate') or None if clean."""
+    """Return rejection reason ('extreme', 'dark', 'blurry', 'duplicate') or None if clean."""
+    if is_extreme_luma(mean_luma):
+        return "extreme"
     if mean_luma < DARK_MEAN_LUMA and p95_luma < DARK_P95_LUMA:
         return "dark"
     if sharpness < BLUR_LAPLACIAN_MIN:
@@ -749,6 +812,8 @@ def extract_frames(
             stats.dark_removed += 1
         elif reason == "blurry":
             stats.blurry_removed += 1
+        elif reason == "extreme":
+            stats.extreme_removed += 1
 
     prev_hist: Optional[np.ndarray] = None
     prev_gray: Optional[np.ndarray] = None
@@ -757,6 +822,7 @@ def extract_frames(
     last_scene_ts = -1e9
     last_kept_ts = -1e9
     last_eval_ts = -1e9
+    awaiting_scene_frame = False
     next_every_ts = 0.0
 
     # State for 'best' mode (one active scene buffer at a time)
@@ -830,12 +896,25 @@ def extract_frames(
                 if is_scene_cut:
                     stats.scenes_detected += 1
                     last_scene_ts = ts_sec
-                    last_kept_ts = ts_sec
                     last_eval_ts = ts_sec
-                    last_kept_hist = hist
-                    last_kept_gray = tiny_gray
-                    # First frame of every detected scene is always preserved.
-                    record_frame(frame_bgr, ts_sec, stats.scenes_detected, sharpness, hist, dhash)
+                    if is_extreme_luma(mean_luma):
+                        stats.extreme_removed += 1
+                        awaiting_scene_frame = True
+                    else:
+                        awaiting_scene_frame = False
+                        last_kept_ts = ts_sec
+                        last_kept_hist = hist
+                        last_kept_gray = tiny_gray
+                        # First visible frame of every detected scene is always preserved.
+                        record_frame(frame_bgr, ts_sec, stats.scenes_detected, sharpness, hist, dhash)
+                elif awaiting_scene_frame:
+                    if not is_extreme_luma(mean_luma):
+                        awaiting_scene_frame = False
+                        last_kept_ts = ts_sec
+                        last_eval_ts = ts_sec
+                        last_kept_hist = hist
+                        last_kept_gray = tiny_gray
+                        record_frame(frame_bgr, ts_sec, stats.scenes_detected, sharpness, hist, dhash)
                 elif (
                     (ts_sec - last_kept_ts) >= min_gap
                     and (ts_sec - last_eval_ts) >= min_gap
@@ -860,12 +939,17 @@ def extract_frames(
                     flush_best_scene()
                     stats.scenes_detected += 1
                     last_scene_ts = ts_sec
-                    scene_first_candidate = (frame_bgr.copy(), ts_sec, stats.scenes_detected, sharpness, hist, dhash)
-                    rejection = check_quality_rejection(hist, dhash, sharpness, mean_luma, p95_luma, recent_kept)
-                    if rejection is None:
-                        scene_best_candidate = scene_first_candidate
-                        scene_best_sharpness = sharpness
+                    if not is_extreme_luma(mean_luma):
+                        scene_first_candidate = (frame_bgr.copy(), ts_sec, stats.scenes_detected, sharpness, hist, dhash)
+                        rejection = check_quality_rejection(hist, dhash, sharpness, mean_luma, p95_luma, recent_kept)
+                        if rejection is None:
+                            scene_best_candidate = scene_first_candidate
+                            scene_best_sharpness = sharpness
+                    else:
+                        stats.extreme_removed += 1
                 elif frame_idx % best_sample_step == 0:
+                    if not is_extreme_luma(mean_luma) and scene_first_candidate is None:
+                        scene_first_candidate = (frame_bgr.copy(), ts_sec, stats.scenes_detected, sharpness, hist, dhash)
                     rejection = check_quality_rejection(hist, dhash, sharpness, mean_luma, p95_luma, recent_kept)
                     if rejection is None:
                         if sharpness > scene_best_sharpness:
@@ -896,8 +980,17 @@ def extract_frames(
 
 
 def write_index_csv(frames: list[ExtractedFrame], csv_path: Path) -> None:
-    """Write index.csv with exact schema."""
-    fieldnames = ["frame_file", "timestamp_sec", "timestamp_mmss", "scene_number", "sharpness", "dialogue"]
+    """Write index.csv with v1 columns plus AI tags & similarity columns."""
+    fieldnames = [
+        "frame_file",
+        "timestamp_sec",
+        "timestamp_mmss",
+        "scene_number",
+        "sharpness",
+        "dialogue",
+        "tags",
+        "ai_similarity_to_prev",
+    ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -910,8 +1003,204 @@ def write_index_csv(frames: list[ExtractedFrame], csv_path: Path) -> None:
                     "scene_number": item.scene_number,
                     "sharpness": f"{item.sharpness:.2f}",
                     "dialogue": item.dialogue,
+                    "tags": item.tags,
+                    "ai_similarity_to_prev": item.ai_similarity_to_prev,
                 }
             )
+
+
+def load_clip_engine():
+    """Load OpenCLIP ViT-B-32 (openai) with model caches forced onto E:."""
+    if os.environ.get("FRAMES_AI_FORCE_FAIL") == "1":
+        raise RuntimeError("Simulated AI model failure (FRAMES_AI_FORCE_FAIL=1)")
+
+    HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    TORCH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    import open_clip
+    import torch
+
+    t0 = time.perf_counter()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    model, _, preprocess = open_clip.create_model_and_transforms(
+        DEFAULT_AI_MODEL,
+        pretrained=DEFAULT_AI_PRETRAINED,
+        device=device,
+        quick_gelu=True,
+    )
+    use_fp16 = False
+    if device == "cuda":
+        try:
+            model = model.half()
+            use_fp16 = True
+        except Exception:
+            use_fp16 = False
+    model.eval()
+    tokenizer = open_clip.get_tokenizer(DEFAULT_AI_MODEL)
+    load_sec = time.perf_counter() - t0
+    prec = "fp16" if use_fp16 else "fp32"
+    print(f"AI CLIP ready: model={DEFAULT_AI_MODEL} ({DEFAULT_AI_PRETRAINED}) | device={device} | {prec} | load={load_sec:.2f}s")
+    return torch, model, preprocess, tokenizer, device, use_fp16, load_sec
+
+
+def renumber_kept_frames(frames: list[ExtractedFrame], frames_dir: Path) -> list[ExtractedFrame]:
+    """Rename surviving JPEGs contiguously (frame_0001.jpg...) without filename collisions."""
+    if not frames:
+        return []
+    temp_paths: list[Path] = []
+    for idx, item in enumerate(frames):
+        tmp_path = frames_dir / f"__tmp_keep_{idx:04d}.jpg"
+        item.image_path.rename(tmp_path)
+        temp_paths.append(tmp_path)
+
+    updated: list[ExtractedFrame] = []
+    for idx, (item, tmp_path) in enumerate(zip(frames, temp_paths), start=1):
+        new_name = f"frame_{idx:04d}.jpg"
+        new_path = frames_dir / new_name
+        tmp_path.rename(new_path)
+        item.frame_file = new_name
+        item.image_path = new_path
+        updated.append(item)
+    return updated
+
+
+def run_ai_clip_pipeline(
+    frames: list[ExtractedFrame],
+    out_dir: Path,
+    ai_threshold: float,
+    stats: ExtractionStats,
+) -> list[ExtractedFrame]:
+    """Embed candidate frames in batches, semantically dedupe, zero-shot tag, and save embeddings.npy."""
+    if not frames:
+        return frames
+
+    torch, model, preprocess, tokenizer, device, use_fp16, load_sec = load_clip_engine()
+    dtype = torch.float16 if use_fp16 else torch.float32
+
+    emb_chunks: list[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, len(frames), AI_BATCH_SIZE):
+            batch_items = frames[start : start + AI_BATCH_SIZE]
+            tensors = []
+            for item in batch_items:
+                with Image.open(item.image_path) as im:
+                    tensors.append(preprocess(im.convert("RGB")))
+            batch_tensor = torch.stack(tensors, dim=0).to(device=device, dtype=dtype)
+            feats = model.encode_image(batch_tensor)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+            emb_chunks.append(feats.float().cpu().numpy())
+
+        tag_prompts = [f"a photo of a {tag}" for tag in AI_ZERO_SHOT_TAGS]
+        text_tokens = tokenizer(tag_prompts).to(device)
+        text_feats = model.encode_text(text_tokens)
+        text_feats = text_feats / text_feats.norm(dim=-1, keepdim=True)
+        tag_embs = text_feats.float().cpu().numpy()
+
+    all_embs = np.vstack(emb_chunks).astype(np.float32)
+
+    kept_frames: list[ExtractedFrame] = []
+    kept_embs_list: list[np.ndarray] = []
+    last_kept_emb: Optional[np.ndarray] = None
+
+    for idx, item in enumerate(frames):
+        emb = all_embs[idx]
+        if idx == 0 or last_kept_emb is None:
+            item.ai_similarity_to_prev = ""
+            kept_frames.append(item)
+            kept_embs_list.append(emb)
+            last_kept_emb = emb
+            continue
+
+        sim = float(np.dot(emb, last_kept_emb))
+        if sim > ai_threshold:
+            stats.ai_duplicates_removed += 1
+            item.image_path.unlink(missing_ok=True)
+        else:
+            item.ai_similarity_to_prev = f"{sim:.4f}"
+            kept_frames.append(item)
+            kept_embs_list.append(emb)
+            last_kept_emb = emb
+
+    kept_frames = renumber_kept_frames(kept_frames, out_dir / "frames")
+    kept_embs = np.vstack(kept_embs_list).astype(np.float32)
+
+    # Zero-shot tags: cosine scores vs 27-label CLIP prompt bank, capped at top 5 above threshold.
+    tag_scores = kept_embs @ tag_embs.T
+    for k, item in enumerate(kept_frames):
+        scores_row = tag_scores[k]
+        matched = [
+            (float(scores_row[j]), AI_ZERO_SHOT_TAGS[j])
+            for j in range(len(AI_ZERO_SHOT_TAGS))
+            if float(scores_row[j]) >= AI_TAG_THRESHOLD
+        ]
+        matched.sort(key=lambda pair: pair[0], reverse=True)
+        item.tags = "; ".join(tag for _, tag in matched[:AI_MAX_TAGS])
+
+    np.save(out_dir / "embeddings.npy", kept_embs)
+
+    stats.ai_used = True
+    stats.ai_device = device
+    stats.ai_model = f"{DEFAULT_AI_MODEL} ({DEFAULT_AI_PRETRAINED})"
+    stats.ai_load_sec = load_sec
+    stats.frames_kept = len(kept_frames)
+    if device == "cuda":
+        stats.ai_vram_mb = torch.cuda.max_memory_allocated() / (1024 * 1024)
+    return kept_frames
+
+
+def run_clip_search(query: str, in_dir: Path, top_k: int = 10) -> int:
+    """Search extracted frames semantically using saved CLIP embeddings.npy."""
+    if not in_dir.is_dir():
+        print(f"Error: folder not found: {in_dir}", file=sys.stderr)
+        return 1
+
+    emb_path = in_dir / "embeddings.npy"
+    csv_path = in_dir / "index.csv"
+    if not emb_path.is_file():
+        print(
+            f"Error: '{emb_path}' not found. Re-run extraction on this video with --ai first.",
+            file=sys.stderr,
+        )
+        return 1
+    if not csv_path.is_file():
+        print(f"Error: '{csv_path}' not found.", file=sys.stderr)
+        return 1
+
+    embeddings = np.load(emb_path).astype(np.float32)
+    with csv_path.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    if len(rows) == 0 or embeddings.shape[0] != len(rows):
+        print(
+            f"Error: index/embeddings mismatch ({len(rows)} rows vs {embeddings.shape[0]} embeddings).",
+            file=sys.stderr,
+        )
+        return 1
+
+    torch, model, _, tokenizer, device, _, _ = load_clip_engine()
+    with torch.no_grad():
+        tokens = tokenizer([query]).to(device)
+        q_feat = model.encode_text(tokens)
+        q_feat = q_feat / q_feat.norm(dim=-1, keepdim=True)
+        q_vec = q_feat.float().cpu().numpy()[0]
+
+    scores = embeddings @ q_vec
+    ranked = np.argsort(-scores)[: max(1, min(top_k, len(rows)))]
+
+    print(f"\n=== AI SEARCH: \"{query}\" in {in_dir} ===")
+    for rank, idx in enumerate(ranked, start=1):
+        row = rows[int(idx)]
+        score = float(scores[int(idx)])
+        frame_path = in_dir / "frames" / row["frame_file"]
+        tags_str = row.get("tags", "") or "-"
+        print(
+            f"{rank:2d}. score={score:.4f} | {row['timestamp_mmss']} ({row['timestamp_sec']}s) "
+            f"| Scene {row['scene_number']} | tags=[{tags_str}] | {frame_path}"
+        )
+    return 0
 
 
 def folder_size_mb(path: Path, exclude_names: set[str] | None = None) -> float:
@@ -929,9 +1218,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="Frames.py",
-        description="Smart video frame extraction with scene detection, quality filtering, contact sheets, and subtitle matching.",
+        description="Smart video frame extraction with scene detection, quality filtering, contact sheets, subtitle matching, and optional CLIP AI semantic dedupe/search.",
     )
-    parser.add_argument("source", help="Local video file path or YouTube URL")
+    parser.add_argument("source", nargs="?", default=None, help="Local video file path or YouTube URL")
     parser.add_argument(
         "--mode",
         choices=["smart", "every", "best"],
@@ -967,6 +1256,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing extracted frames/sheets/index without prompting",
     )
+    parser.add_argument(
+        "--ai",
+        action="store_true",
+        help="Enable CLIP ViT-B-32 semantic deduplication, auto-tagging, and search embeddings",
+    )
+    parser.add_argument(
+        "--ai-threshold",
+        type=float,
+        default=DEFAULT_AI_THRESHOLD,
+        help=f"CLIP cosine similarity cutoff for dropping semantic duplicates (default: {DEFAULT_AI_THRESHOLD})",
+    )
+    parser.add_argument(
+        "--search",
+        type=str,
+        default=None,
+        help="Search an already-extracted --ai output folder by natural-language text query",
+    )
+    parser.add_argument(
+        "--in",
+        dest="in_dir",
+        type=Path,
+        default=None,
+        help="Target extracted output directory for --search",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum search matches to display (default: 10)",
+    )
     return parser
 
 
@@ -974,6 +1293,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     """CLI entrypoint."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.search is not None:
+        if args.in_dir is None:
+            print("Error: --search requires --in <output_folder>.", file=sys.stderr)
+            return 1
+        try:
+            return run_clip_search(args.search, args.in_dir, top_k=args.top)
+        except Exception as exc:
+            print(f"Error: AI search failed: {exc}", file=sys.stderr)
+            return 1
+
+    if not args.source:
+        parser.error("the following arguments are required: source (unless using --search)")
 
     if args.seconds <= 0:
         print("Error: --seconds must be greater than 0.", file=sys.stderr)
@@ -983,6 +1315,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     if not (0.01 <= args.threshold <= 1.0):
         print("Error: --threshold must be between 0.01 and 1.0.", file=sys.stderr)
+        return 1
+    if not (0.0 <= args.ai_threshold <= 1.0):
+        print("Error: --ai-threshold must be between 0.0 and 1.0.", file=sys.stderr)
         return 1
 
     start_time = time.perf_counter()
@@ -1010,7 +1345,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Title      : {video_info.title}")
         print(f"Duration   : {format_mmss(video_info.stream_duration_sec)} ({video_info.stream_duration_sec:.2f}s)")
         print(f"Resolution : {video_info.width}x{video_info.height} @ {video_info.fps:.2f} fps")
-        print(f"Mode       : {args.mode}")
+        print(f"Mode       : {args.mode}" + (" + AI CLIP" if args.ai else ""))
 
         cues = load_subtitles(video_path, ffmpeg_path, ffprobe_path)
         if cues:
@@ -1029,11 +1364,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             cues=cues,
         )
 
+        if args.ai:
+            print(f"\nRunning CLIP semantic dedupe & auto-tagging on {len(frames)} candidate frames...")
+            try:
+                frames = run_ai_clip_pipeline(
+                    frames=frames,
+                    out_dir=out_dir,
+                    ai_threshold=args.ai_threshold,
+                    stats=stats,
+                )
+            except Exception as exc:
+                print(
+                    f"Warning: --ai CLIP processing failed ({exc}). Continuing with math-only results.",
+                    file=sys.stderr,
+                )
+
         stats.sheets_created = build_contact_sheets(
             frames=frames,
             sheets_dir=out_dir / "sheets",
             title=video_info.title,
-            mode=args.mode,
+            mode=f"{args.mode}+ai" if stats.ai_used else args.mode,
         )
         write_index_csv(frames, out_dir / "index.csv")
 
@@ -1045,14 +1395,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Video name       : {video_info.title}")
         print(f"Duration         : {format_mmss(stats.actual_duration_sec)} ({stats.actual_duration_sec:.2f}s)")
         print(f"Resolution       : {video_info.width}x{video_info.height}")
-        print(f"Mode             : {args.mode}")
+        print(f"Mode             : {args.mode}" + (" + ai" if stats.ai_used else ""))
         print(f"Scenes detected  : {stats.scenes_detected}")
         print(f"Frames kept      : {stats.frames_kept}")
         print(f"Duplicates rem.  : {stats.duplicates_removed}")
         print(
-            f"Blurry/dark rem. : {stats.blurry_removed + stats.dark_removed} "
-            f"(blurry={stats.blurry_removed}, dark={stats.dark_removed})"
+            f"Blurry/dark rem. : {stats.blurry_removed + stats.dark_removed + stats.extreme_removed} "
+            f"(blurry={stats.blurry_removed}, dark={stats.dark_removed}, extreme_flash={stats.extreme_removed})"
         )
+        if stats.ai_used:
+            print(f"AI dupes rem.    : {stats.ai_duplicates_removed} (sim > {args.ai_threshold:.2f})")
+            print(f"AI model/device  : {stats.ai_model} on {stats.ai_device} (load={stats.ai_load_sec:.2f}s, tag_thresh={AI_TAG_THRESHOLD})")
+            if stats.ai_vram_mb > 0:
+                print(f"AI peak VRAM     : {stats.ai_vram_mb:.1f} MB")
         print(f"Sheets created   : {stats.sheets_created}")
         print(f"Output folder    : {out_dir}")
         print(f"Time taken       : {elapsed:.2f}s")
